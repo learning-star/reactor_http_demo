@@ -1,9 +1,25 @@
+#include "HttpServer.h"
 #include "Logger.h"
 
 #include <csignal>
+#include <exception>
+#include <string>
 
-int main() {
+int main(int argc, char* argv[]) {
     ::signal(SIGPIPE, SIG_IGN);
-    Logger::log("reactor_http_demo bootstrap ok");
+
+    int port = 8080;
+    if (argc > 1) {
+        port = std::stoi(argv[1]);
+    }
+
+    try {
+        HttpServer server(port, 4, 4);
+        server.start();
+    } catch (const std::exception& ex) {
+        Logger::log(std::string("fatal error: ") + ex.what());
+        return 1;
+    }
+
     return 0;
 }

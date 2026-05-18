@@ -7,7 +7,10 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
 add_executable(reactor_http_demo
+    src/EventLoop.cpp
+    src/HttpServer.cpp
     src/Logger.cpp
+    src/WorkerThreadPool.cpp
     src/main.cpp
 )
 
