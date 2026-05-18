@@ -58,6 +58,38 @@ reactor_http_demo ok
 slow response after 3 seconds
 ```
 
+## Keep-Alive And Session Test
+
+HTTP/1.1 keep-alive is enabled by default. A single TCP connection can carry
+multiple sequential requests, and each response includes a simple `sid` cookie.
+
+Use one `curl` process with two URLs to let curl reuse the same connection:
+
+```bash
+curl --noproxy '*' -v \
+  http://127.0.0.1:8080/fast \
+  http://127.0.0.1:8080/status
+```
+
+Use a cookie jar to verify that the server-side session request counter
+continues across requests:
+
+```bash
+curl --noproxy '*' -c /tmp/reactor_cookie.txt -b /tmp/reactor_cookie.txt \
+  http://127.0.0.1:8080/fast \
+  http://127.0.0.1:8080/status
+```
+
+Expected bodies include the same session id and increasing count:
+
+```text
+session=s...
+request_count=1
+...
+session=s...
+request_count=2
+```
+
 ## Simple Concurrent Pressure Test
 
 Run concurrent fast and slow requests and watch the server logs:

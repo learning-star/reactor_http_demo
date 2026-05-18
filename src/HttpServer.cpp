@@ -5,6 +5,7 @@
 #include <arpa/inet.h>
 #include <cerrno>
 #include <chrono>
+#include <cctype>
 #include <cstring>
 #include <fcntl.h>
 #include <netinet/in.h>
@@ -19,6 +20,7 @@
 namespace {
 constexpr int kBacklog = 128;
 constexpr int kMaxEvents = 16;
+constexpr const char* kSessionCookieName = "sid=";
 }
 
 HttpServer::HttpServer(int port, int ioThreadCount, int workerThreadCount)
@@ -169,6 +171,10 @@ void HttpServer::assignConnection(int connfd) {
 }
 
 void HttpServer::onReadable(const std::shared_ptr<Connection>& conn) {
+    if (conn->closed) {
+        return;
+    }
+
     Logger::log("request read event for connfd=" + std::to_string(conn->fd) +
                 " on IOReactor " + std::to_string(conn->reactorIndex));
 
@@ -177,10 +183,6 @@ void HttpServer::onReadable(const std::shared_ptr<Connection>& conn) {
         const ssize_t n = ::recv(conn->fd, buffer, sizeof(buffer), 0);
         if (n > 0) {
             conn->inputBuffer.append(buffer, static_cast<std::size_t>(n));
-            if (conn->inputBuffer.find("\r\n\r\n") != std::string::npos) {
-                handleRequest(conn, conn->inputBuffer);
-                return;
-            }
             continue;
         }
         if (n == 0) {
@@ -188,7 +190,7 @@ void HttpServer::onReadable(const std::shared_ptr<Connection>& conn) {
             return;
         }
         if (errno == EAGAIN || errno == EWOULDBLOCK) {
-            return;
+            break;
         }
         if (errno == EINTR) {
             continue;
@@ -198,28 +200,86 @@ void HttpServer::onReadable(const std::shared_ptr<Connection>& conn) {
         closeConnection(conn);
         return;
     }
+
+    processBufferedRequests(conn);
 }
 
-void HttpServer::handleRequest(const std::shared_ptr<Connection>& conn,
-                               const std::string& requestText) {
-    const std::string path = parsePath(requestText);
-    Logger::log("handler for " + path + " runs on IOReactor " +
-                std::to_string(conn->reactorIndex));
+void HttpServer::processBufferedRequests(const std::shared_ptr<Connection>& conn) {
+    while (!conn->closed && !conn->waitingResponse) {
+        const std::size_t headerEnd = conn->inputBuffer.find("\r\n\r\n");
+        if (headerEnd == std::string::npos) {
+            return;
+        }
 
-    if (path == "/fast") {
-        queueResponse(conn, makeResponse(200, "OK", "fast response\n"));
-    } else if (path == "/status") {
-        queueResponse(conn, makeResponse(200, "OK", "reactor_http_demo ok\n"));
-    } else if (path == "/slow") {
-        handleSlowRequest(conn);
-    } else {
-        queueResponse(conn, makeResponse(404, "Not Found", "not found\n"));
+        const std::string requestText = conn->inputBuffer.substr(0, headerEnd + 4);
+        conn->inputBuffer.erase(0, headerEnd + 4);
+
+        auto request = parseRequest(requestText, conn);
+        if (!request) {
+            conn->waitingResponse = true;
+            queueResponse(conn,
+                          makeResponse(400, "Bad Request", "bad request\n", false, conn->sessionId),
+                          true);
+            return;
+        }
+
+        handleRequest(conn, *request);
     }
 }
 
-void HttpServer::handleSlowRequest(const std::shared_ptr<Connection>& conn) {
+void HttpServer::handleRequest(const std::shared_ptr<Connection>& conn,
+                               const HttpRequest& request) {
+    conn->waitingResponse = true;
+
+    const int sessionRequestCount = recordSessionRequest(request.sessionId);
+    Logger::log("handler for " + request.path + " runs on IOReactor " +
+                std::to_string(conn->reactorIndex));
+    Logger::log("session " + request.sessionId +
+                " request count=" + std::to_string(sessionRequestCount));
+
+    if (request.path == "/fast") {
+        const std::string body = "fast response\nsession=" + request.sessionId +
+                                 "\nrequest_count=" + std::to_string(sessionRequestCount) + "\n";
+        queueResponse(conn,
+                      makeResponse(200, "OK", body, request.keepAlive, request.sessionId),
+                      !request.keepAlive);
+    } else if (request.path == "/status") {
+        std::size_t activeConnections = 0;
+        std::size_t activeSessions = 0;
+        {
+            std::lock_guard<std::mutex> lock(connectionsMutex_);
+            activeConnections = connections_.size();
+        }
+        {
+            std::lock_guard<std::mutex> lock(sessionsMutex_);
+            activeSessions = sessions_.size();
+        }
+
+        std::ostringstream body;
+        body << "reactor_http_demo ok\n"
+             << "active_connections=" << activeConnections << "\n"
+             << "active_sessions=" << activeSessions << "\n"
+             << "session=" << request.sessionId << "\n"
+             << "request_count=" << sessionRequestCount << "\n";
+        queueResponse(conn,
+                      makeResponse(200, "OK", body.str(), request.keepAlive, request.sessionId),
+                      !request.keepAlive);
+    } else if (request.path == "/slow") {
+        handleSlowRequest(conn, request, sessionRequestCount);
+    } else {
+        queueResponse(conn,
+                      makeResponse(404, "Not Found", "not found\n", request.keepAlive, request.sessionId),
+                      !request.keepAlive);
+    }
+}
+
+void HttpServer::handleSlowRequest(const std::shared_ptr<Connection>& conn,
+                                   const HttpRequest& request,
+                                   int sessionRequestCount) {
     std::weak_ptr<Connection> weakConn = conn;
-    workers_.submit([this, weakConn] {
+    const bool keepAlive = request.keepAlive;
+    const std::string sessionId = request.sessionId;
+    workers_.submit([this, weakConn, keepAlive, sessionId, sessionRequestCount] {
         Logger::log("slow business runs in WorkerThread");
         std::this_thread::sleep_for(std::chrono::seconds(3));
 
@@ -228,22 +288,30 @@ void HttpServer::handleSlowRequest(const std::shared_ptr<Connection>& conn) {
             return;
         }
 
-        const std::string response = makeResponse(200, "OK", "slow response after 3 seconds\n");
+        const std::string body = "slow response after 3 seconds\nsession=" + sessionId +
+                                 "\nrequest_count=" + std::to_string(sessionRequestCount) + "\n";
+        const std::string response = makeResponse(200, "OK", body, keepAlive, sessionId);
         Logger::log("slow callback invoked; queue response back to IOReactor " +
                     std::to_string(conn->reactorIndex));
-        queueResponse(conn, response);
+        queueResponse(conn, response, !keepAlive);
     });
 }
 
 void HttpServer::queueResponse(const std::shared_ptr<Connection>& conn,
-                               const std::string& response) {
-    conn->loop->queueInLoop([this, conn, response] {
-        sendResponseAndClose(conn, response);
+                               const std::string& response,
+                               bool closeAfterWrite) {
+    conn->loop->queueInLoop([this, conn, response, closeAfterWrite] {
+        sendResponse(conn, response, closeAfterWrite);
     });
 }
 
-void HttpServer::sendResponseAndClose(const std::shared_ptr<Connection>& conn,
-                                      const std::string& response) {
+void HttpServer::sendResponse(const std::shared_ptr<Connection>& conn,
+                              const std::string& response,
+                              bool closeAfterWrite) {
+    if (conn->closed) {
+        return;
+    }
+
     Logger::log("send for connfd=" + std::to_string(conn->fd) +
                 " runs on IOReactor " + std::to_string(conn->reactorIndex));
 
@@ -268,10 +336,24 @@ void HttpServer::sendResponseAndClose(const std::shared_ptr<Connection>& conn,
         break;
     }
 
-    closeConnection(conn);
+    conn->waitingResponse = false;
+
+    if (closeAfterWrite) {
+        closeConnection(conn);
+        return;
+    }
+
+    Logger::log("connfd=" + std::to_string(conn->fd) +
+                " keep-alive remains on IOReactor " + std::to_string(conn->reactorIndex));
+    processBufferedRequests(conn);
 }
 
 void HttpServer::closeConnection(const std::shared_ptr<Connection>& conn) {
+    if (conn->closed) {
+        return;
+    }
+    conn->closed = true;
+
     {
         std::lock_guard<std::mutex> lock(connectionsMutex_);
         auto it = connections_.find(conn->fd);
@@ -284,28 +366,123 @@ void HttpServer::closeConnection(const std::shared_ptr<Connection>& conn) {
     conn->loop->removeFd(conn->fd);
 }
 
-std::string HttpServer::parsePath(const std::string& requestText) {
+std::optional<HttpServer::HttpRequest> HttpServer::parseRequest(
+    const std::string& requestText,
+    const std::shared_ptr<Connection>& conn) {
     std::istringstream iss(requestText);
-    std::string method;
-    std::string path;
-    iss >> method >> path;
-    if (method != "GET") {
-        return "";
+    HttpRequest request;
+    iss >> request.method >> request.path >> request.version;
+    if (request.method.empty() || request.path.empty() || request.version.empty()) {
+        return std::nullopt;
     }
-    return path;
+    if (request.method != "GET") {
+        request.path = "";
+    }
+
+    std::string line;
+    std::getline(iss, line);
+    while (std::getline(iss, line)) {
+        if (!line.empty() && line.back() == '\r') {
+            line.pop_back();
+        }
+        if (line.empty()) {
+            break;
+        }
+
+        const std::size_t colon = line.find(':');
+        if (colon == std::string::npos) {
+            continue;
+        }
+        request.headers[toLower(trim(line.substr(0, colon)))] = trim(line.substr(colon + 1));
+    }
+
+    const std::string connection = toLower(findHeader(request, "connection"));
+    if (request.version == "HTTP/1.1") {
+        request.keepAlive = connection != "close";
+    } else {
+        request.keepAlive = connection == "keep-alive";
+    }
+
+    request.sessionId = ensureSession(request, conn);
+    return request;
+}
+
+std::string HttpServer::ensureSession(const HttpRequest& request,
+                                      const std::shared_ptr<Connection>& conn) {
+    if (!conn->sessionId.empty()) {
+        return conn->sessionId;
+    }
+
+    const std::string cookie = findHeader(request, "cookie");
+    const std::size_t pos = cookie.find(kSessionCookieName);
+    if (pos != std::string::npos) {
+        const std::size_t valueStart = pos + std::strlen(kSessionCookieName);
+        std::size_t valueEnd = cookie.find(';', valueStart);
+        if (valueEnd == std::string::npos) {
+            valueEnd = cookie.size();
+        }
+        const std::string sid = cookie.substr(valueStart, valueEnd - valueStart);
+        if (!sid.empty()) {
+            conn->sessionId = sid;
+            Logger::log("connfd=" + std::to_string(conn->fd) +
+                        " resumes session " + sid);
+            return conn->sessionId;
+        }
+    }
+
+    std::ostringstream sid;
+    sid << "s" << Logger::tid() << "-" << nextSessionId_.fetch_add(1);
+    conn->sessionId = sid.str();
+    Logger::log("connfd=" + std::to_string(conn->fd) +
+                " creates session " + conn->sessionId);
+    return conn->sessionId;
+}
+
+int HttpServer::recordSessionRequest(const std::string& sessionId) {
+    std::lock_guard<std::mutex> lock(sessionsMutex_);
+    auto& session = sessions_[sessionId];
+    ++session.requestCount;
+    return session.requestCount;
 }
 
 std::string HttpServer::makeResponse(int statusCode,
                                      const std::string& reason,
-                                     const std::string& body) {
+                                     const std::string& body,
+                                     bool keepAlive,
+                                     const std::string& sessionId) const {
     std::ostringstream oss;
     oss << "HTTP/1.1 " << statusCode << ' ' << reason << "\r\n"
         << "Content-Type: text/plain; charset=utf-8\r\n"
         << "Content-Length: " << body.size() << "\r\n"
-        << "Connection: close\r\n"
+        << "Connection: " << (keepAlive ? "keep-alive" : "close") << "\r\n"
+        << "Set-Cookie: sid=" << sessionId << "; Path=/; HttpOnly\r\n"
         << "\r\n"
         << body;
     return oss.str();
+}
+
+std::string HttpServer::findHeader(const HttpRequest& request, const std::string& name) {
+    auto it = request.headers.find(toLower(name));
+    if (it == request.headers.end()) {
+        return "";
+    }
+    return it->second;
+}
+
+std::string HttpServer::trim(const std::string& value) {
+    const std::size_t first = value.find_first_not_of(" \t\r\n");
+    if (first == std::string::npos) {
+        return "";
+    }
+    const std::size_t last = value.find_last_not_of(" \t\r\n");
+    return value.substr(first, last - first + 1);
+}
+
+std::string HttpServer::toLower(std::string value) {
+    for (char& ch : value) {
+        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    }
+    return value;
 }
 
 void HttpServer::setNonBlocking(int fd) {
