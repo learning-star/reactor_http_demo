@@ -11,6 +11,10 @@ request lifecycle must be visible through logs.
 ## Development Rules
 
 - Work on a non-`master` branch.
+- Before generating or changing code for a new feature, first split the work
+  into implementation steps and explain the planned approach for each step.
+- Wait for the user's confirmation for each planned step before generating that
+  stage's code.
 - Develop in small runnable stages.
 - After each stage:
   - build or otherwise verify the current stage,
