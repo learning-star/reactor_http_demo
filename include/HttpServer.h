@@ -19,6 +19,8 @@ public:
     void stop();
 
 private:
+    // One connection is permanently bound to one IOReactor. For a learning
+    // server we close after every response, so this small state object is enough.
     struct Connection {
         int fd{-1};
         int reactorIndex{-1};
@@ -29,6 +31,9 @@ private:
     int createListenFd() const;
     void acceptLoop();
     void acceptConnection();
+
+    // Round-robin assignment is the only cross-reactor load balancing policy in
+    // this demo. After this point, all socket IO goes through conn->loop.
     void assignConnection(int connfd);
     void onReadable(const std::shared_ptr<Connection>& conn);
     void handleRequest(const std::shared_ptr<Connection>& conn,

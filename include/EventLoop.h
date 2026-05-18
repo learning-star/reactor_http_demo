@@ -22,7 +22,12 @@ public:
     void start();
     void stop();
 
+    // Thread-safe entry point used by MainReactor and Worker threads to move
+    // work back to this IOReactor. eventfd wakes epoll_wait after enqueueing.
     void queueInLoop(Task task);
+
+    // Must run in this EventLoop's own thread. The demo queues this from
+    // HttpServer::assignConnection so fd registration follows ownership.
     void addFd(int fd, ReadCallback readCallback, CloseCallback closeCallback);
     void removeFd(int fd);
 
